@@ -12,7 +12,7 @@
    save_state="y"
    date_written="2016-03-29 14:40:46"
    requires="4.98"
-   version="3.8"
+   version="3.9"
    >
 <description trim="y">
 <![CDATA[
@@ -33,7 +33,12 @@ Auction Utilities: the Aardwolf marketplace in a window, safe bidding, and click
   safe <command with an amount>    safe bid 123 3.5m   sends   bid 123 3500000
                                    k, m and b are understood, and commas are allowed.
 
-In the window: click a column heading to sort, click a row for the item's details, right-click a row for bid,
+Game filter... (in the window) opens a panel: pick any number of choices, or type your own words, then Apply. It asks the game for only some items (currency, wear location, type, stat, level range and
+more, as in "help ifilter"). It stays on for Refresh and automatic refresh until cleared. Typing lbid -f or
+market filter does the same.
+
+In the window: the Buyout column and filter show which items can be bought outright (a * before the currency
+in the game's list). Click a column heading to sort, click a row for the item's details, right-click a row for bid,
 proxy bid and watch. The mouse wheel scrolls. Right-click the window itself for bring to front and send to back.
 Every bid made from the window is confirmed first, with the amount written out in full.
 ]]>
@@ -44,7 +49,7 @@ Every bid made from the window is confirmed first, with the amount written out i
   <!-- the game's "You entered:" line for market commands and capture tags is simply hidden; every other one is left alone -->
   <trigger enabled="y" name="au_entered" match="^You entered: (?:lbid(?: .*)?|r?bid \d+.*|market (?:list|search|filter|bid)(?: .*)?|echo .*\{(?:Begin|End) Capture \d+\})$" regexp="y" omit_from_output="y" keep_evaluating="y" sequence="1"/>
 
-  <trigger enabled="y" match="^(?:\{chan ch=[^}]*\})?(Market|Auction|Remort Auction): \w+ (?:is auctioning|is selling|of).*(?:Level \d+, )?Num (\d+)\)\.?(?: Auction is for .*\.| Current bid is [\d,]+\.)?\s*$" regexp="y" omit_from_output="y" script="au_channel" sequence="8"/>
+  <trigger enabled="y" match="^(?:\{chan ch=[^}]*\})?(Market|Auction|Remort Auction): \w+ (?:is auctioning|is selling|of).*(?:Level \d+, )?Num (\d+)\)\.?(?: Auction is for .*\.| Current bid is [\d,]+(?: [A-Za-z]+)?\.)?\s*$" regexp="y" omit_from_output="y" script="au_channel" sequence="8"/>
   <trigger enabled="y" match="^\s{0,3}(\d+)\s+-\s+\w+.*?\d+\s+[\d,]+\s+\d+$" regexp="y" omit_from_output="y" script="au_auctionRow" sequence="8"/>
 </triggers>
 
@@ -71,7 +76,7 @@ local AW                                   -- the themed window object
 local items = {}                           -- market list: { num, name, runs, lvl, cur, bid, mine, bids, ends, showcase, buyable }
 local listAt = 0                           -- when the list was last read
 local watch = {}                           -- [num] = { name, bid, ends, alerted }
-local view = { tab = "market", sort = "ends", desc = false, filter = "all", search = "", top = 0, sel = nil }
+local view = { tab = "market", sort = "ends", desc = false, filter = "all", search = "", top = 0, sel = nil, listCmd = "lbid" }
 local detail                               -- { num, action, lines, buyout, ends, bid }
 local pending                              -- detail request waiting for its answer
 local ui = { rows = {}, added = {}, new = {} }
@@ -130,10 +135,14 @@ end
 -- Reading the market list
 ---------------------------------------------------------------------------
 -- "*68059 (Dazzling) a protective cloa 198  Gold      100,000,000    4   3d 11:50:42"
+-- the game's spelling of a currency, however it was typed (nil if it is not one)
+local CURRENCIES = { gold = "Gold", qp = "Qp", tp = "TP" }
+local function currency(s) return CURRENCIES[(s or ""):lower()] end
 local function parseRow(line)
   local star, num, name, lvl, buy, cur, bid, mine, bids, left =
-    line:match("^([ %*]?)(%d+) (.-)%s+(%d+) ([ %*])(%a+)%s+([%d,]+)(%*?)%s+(%d+)%s+([%dd: CLOSING]+)%s*$")
-  if not num or not (cur == "Gold" or cur == "QP" or cur == "TP") then return nil end
+    line:match("^([ %*]?)(%d+) (.-)%s+(%d+) ([ %*])%s*(%a+)%s+([%d,]+)(%*?)%s+(%d+)%s+([%dd: CLOSING]+)%s*$")
+  cur = currency(cur)
+  if not num or not cur then return nil end
   local secs = parseLeft((left:gsub("^%s+", "")))
   if not secs then return nil end
   return { num = tonumber(num), name = name, lvl = tonumber(lvl), cur = cur, bid = tonumber((bid:gsub(",", ""))),
@@ -206,7 +215,77 @@ local function stray(styles, line)
   echo(styles)
 end
 
-local function readList(captured, popup)
+---------------------------------------------------------------------------
+-- Game filters ("help ifilter"): the list itself does not say what an item is or where it is worn, so the game has to
+-- do these. They are kept as the words of the last "lbid -f" command that returned a list.
+---------------------------------------------------------------------------
+local GAME = {
+  { "Currency", "one", { "gold", "qp", "tp" } },
+  { "Wear location", "one", { "light", "head", "eyes", "ear", "neck", "back", "medal", "torso", "body", "waist", "arms", "wrist",
+    "hands", "finger", "legs", "feet", "shield", "wield", "hold", "float", "above", "sleeping" } },
+  { "Item type", "one", { "weapon", "armor", "container", "portal", "potion", "pill", "scroll", "staff", "wand", "food", "drink",
+    "fountain", "furniture", "boat", "campfire", "treasure" } },
+  { "Stat", "many", { "str", "int", "wis", "con", "dex", "luck", "hp", "mana", "move", "hitroll", "damroll" } },
+  { "Show only", "many", { "showcase", "closing", "mine", "outbid", "clanitem", "precious", "special", "bonus" } },
+}
+local function gameWords(cmd)
+  local rest = (cmd or ""):lower():match("^lbid %-f%s+(.+)$") or (cmd or ""):lower():match("^market filter%s+(.+)$")
+  local words = {}
+  for w in (rest or ""):gmatch("%S+") do words[#words + 1] = w end
+  return words
+end
+local function gameCommand(words)
+  local nums, rest = {}, {}
+  for _, w in ipairs(words) do local t = w:match("^%d+$") and nums or rest; t[#t + 1] = w end
+  for _, w in ipairs(rest) do nums[#nums + 1] = w end        -- the level range goes first
+  if #nums == 0 then return "lbid" end
+  return "lbid -f " .. table.concat(nums, " ")
+end
+-- the words after picking "word": picked again it comes off; "one" groups hold a single choice
+local function toggled(words, word)
+  local group, had
+  for _, g in ipairs(GAME) do for _, w in ipairs(g[3]) do if w == word then group = g end end end
+  local drop = {}
+  if group and group[2] == "one" then for _, w in ipairs(group[3]) do drop[w] = true end end
+  local out = {}
+  for _, w in ipairs(words) do
+    if w == word then had = true elseif not drop[w] then out[#out + 1] = w end
+  end
+  if not had then out[#out + 1] = word end
+  return out
+end
+local function levelled(words, range)                       -- the words with their level range replaced
+  local out = {}
+  for n in range:gmatch("%d+") do out[#out + 1] = n end
+  for _, w in ipairs(words) do if not w:match("^%d+$") then out[#out + 1] = w end end
+  return out
+end
+local function noteWatched(list)
+  for _, it in ipairs(list) do
+    local w = watch[it.num]
+    if w then
+      if w.bid and it.bid > w.bid and not it.mine then say("New bid on watched item " .. it.num .. " (" .. it.name .. "): " .. commas(it.bid) .. " " .. it.cur) end
+      w.name, w.bid, w.ends = it.name, it.bid, it.ends
+    end
+  end
+end
+-- "market list" rather than "lbid", so this never swallows a refresh the player asks for at the same moment
+local function checkWatched()
+  ask("market list", function(captured)
+    local list, others, header = {}, {}, false
+    for _, styles in ipairs(captured) do
+      local line = textOf(styles)
+      local it = parseRow(line)
+      if it then list[#list + 1] = it
+      elseif line:match("^Num%s+Item Description%s+Lvl%s+Type%s+Last Bid") then header = true
+      elseif not (line:match("^%s*%[ Aardwolf Marketplace %- .*%]%s*$") or line:match("^%-%-%-%-[%- ]*$")) then others[#others + 1] = { styles, line } end
+    end
+    for _, o in ipairs(others) do stray(o[1], o[2]) end
+    if header then noteWatched(list); alerts(); safeDraw() end
+  end)
+end
+
+local function readList(captured, popup, cmd)
   local new, others, header = {}, {}, false
   for _, styles in ipairs(captured) do
     local line = textOf(styles)
@@ -220,13 +299,20 @@ local function readList(captured, popup)
     end
   end
   for _, o in ipairs(others) do stray(o[1], o[2]) end
-  if not header then return end                   -- not a list at all (an error message, shown above): keep what we had
-  items, listAt = new, os.time()
-  for _, it in ipairs(items) do
-    local w = watch[it.num]
-    if w then
-      if w.bid and it.bid > w.bid and not it.mine then say("New bid on watched item " .. it.num .. " (" .. it.name .. "): " .. commas(it.bid) .. " " .. it.cur) end
-      w.name, w.bid, w.ends = it.name, it.bid, it.ends
+  if not header then                              -- not a list at all (an error message, shown above): keep what we had
+    if cmd ~= view.listCmd then say("That did not return a list, so the window was not changed.") end
+    return
+  end
+  -- only a game filter stays on for later refreshes; a search or other listing is shown once
+  local kept = #gameWords(cmd) > 0 and cmd or "lbid"
+  items, listAt, view.listCmd = new, os.time(), kept
+  noteWatched(new)
+  -- watched items that this narrower list leaves out are still followed, from the whole list
+  if cmd ~= "lbid" and cmd ~= "market list" then
+    local listed = {}
+    for _, it in ipairs(new) do listed[it.num] = true end
+    for num, w in pairs(watch) do
+      if not listed[num] and not (w.ends and w.ends <= os.time()) then checkWatched(); break end
     end
   end
   alerts()
@@ -236,7 +322,10 @@ end
 
 local function refresh(cmd, popup)
   if not IsConnected() then say("Not connected."); return end
-  ask(cmd or "lbid", function(captured) readList(captured, popup) end)
+  cmd = cmd or view.wantCmd or view.listCmd
+  if cmd == "lbid" or #gameWords(cmd) > 0 then view.wantCmd = cmd end      -- what the next filter choice builds on
+  local function settled() if view.wantCmd == cmd or not next(asking) then view.wantCmd = nil end end
+  ask(cmd, function(captured) settled(); readList(captured, popup, cmd) end, settled)
 end
 
 function au_channel(n, line, wc, styles)
@@ -248,9 +337,6 @@ function au_channel(n, line, wc, styles)
 end
 function au_auctionRow(n, line, wc, styles) echoLinked(styles, tonumber(wc[1]), "bid") end
 
----------------------------------------------------------------------------
--- Item details (the game's stat box)
----------------------------------------------------------------------------
 local function readDetail(p, captured)
   local others = {}
   local inName = false
@@ -266,7 +352,7 @@ local function readDetail(p, captured)
       v = line:match("^|%s*Current [Bb]id%s*:?%s*([%d,]+)")
       if v then p.bid = tonumber((v:gsub(",", ""))) end
       v = line:match("^|%s*Current [Bb]id%s*:?%s*[%d,]+%s*(%a+)")
-      if v then p.cur = v end
+      if v then p.cur = currency(v) or v end
       v = line:match("^|%s*Auction will end in%s*:%s*(.-)%s*|")
       if v then
         local d = tonumber(v:match("(%d+) days?")) or 0
@@ -333,7 +419,7 @@ end
 -- The lowest gold bid the marketplace takes: 5% over the current bid, but never more than 500,000 over it (the game's own
 -- "You have to beat the current bid by at least ..." messages), and at least 500 over it (so 501 to open)
 -- (worked out from the game's own bid histories). The regular auction ("help bid"): 5% or 50,000 gold more, whichever is less.
--- QP, TP and remort auctions have other steps, so none is guessed for them.
+-- Qp, TP and remort auctions have other steps, so none is guessed for them.
 local function minimumBid(action, num)
   local cur = currentBid(action, num)
   local it = itemByNum(num)
@@ -424,8 +510,8 @@ end
 ---------------------------------------------------------------------------
 -- Drawing
 ---------------------------------------------------------------------------
-local FILTERS = { { "all", "All" }, { "soon", "Ending soon" }, { "nobids", "No bids" }, { "showcase", "Showcase" }, { "watched", "Watched" }, { "mine", "High bidder" } }
-local COLS = { { "num", "Num", "*000000" }, { "name", "Item" }, { "lvl", "Lvl", "000" }, { "bid", "Last bid", "0,000,000,000 QP" }, { "bids", "Bids", "000" }, { "ends", "Time left", "0d 00:00:00" } }
+local FILTERS = { { "all", "All" }, { "soon", "Ending soon" }, { "nobids", "No bids" }, { "showcase", "Showcase" }, { "buyout", "Buyout" }, { "watched", "Watched" }, { "mine", "High bidder" } }
+local COLS = { { "num", "Num", "*000000" }, { "name", "Item" }, { "lvl", "Lvl", "000" }, { "bid", "Last bid", "0,000,000,000 Gold *" }, { "buyable", "Buyout", "Yes" }, { "bids", "Bids", "000" }, { "ends", "Time left", "0d 00:00:00" } }
 
 local function shown()
   local out, q = {}, view.search:lower()
@@ -434,6 +520,7 @@ local function shown()
     if f == "soon" then ok = it.ends > os.time() and it.ends - os.time() <= 3 * 3600
     elseif f == "nobids" then ok = it.bids == 0
     elseif f == "showcase" then ok = it.showcase
+    elseif f == "buyout" then ok = it.buyable
     elseif f == "watched" then ok = watch[it.num] ~= nil
     elseif f == "mine" then ok = it.mine end
     if ok and q ~= "" then ok = it.name:lower():find(q, 1, true) ~= nil end
@@ -444,6 +531,7 @@ local function shown()
     if a.showcase ~= b.showcase then return a.showcase end
     local x, y = a[key], b[key]
     if key == "name" then x, y = x:lower(), y:lower() end
+    if key == "buyable" then x, y = x and 0 or 1, y and 0 or 1 end      -- ascending: the ones with a buyout first
     if x == y then return a.num < b.num end
     if desc then return x > y end
     return x < y
@@ -483,8 +571,15 @@ end
 
 local function drawMarket(P, x, y, right, bottom)
   local bx = x
-  for _, f in ipairs(FILTERS) do bx = button(P, "f_" .. f[1], f[2], bx, y, P.text, "AU_filter", nil, view.filter == f[1]) end
-  bx = button(P, "search", view.search == "" and "Search..." or ("Search: " .. view.search), bx, y, P.blue, "AU_search", "Filter by item name (empty clears it)")
+  local function place(id, label, color, fn, tip, on)
+    if bx > x and bx + tw(FONT_B, label) + 14 > right then bx, y = x, y + lh + 10 end
+    bx = button(P, id, label, bx, y, color, fn, tip, on)
+  end
+  for _, f in ipairs(FILTERS) do place("f_" .. f[1], f[2], P.text, "AU_filter", nil, view.filter == f[1]) end
+  place("search", view.search == "" and "Search..." or ("Search: " .. view.search), P.blue, "AU_search", "Filter by item name (empty clears it)")
+  local words = gameWords(view.listCmd)
+  place("game", #words == 0 and "Game filter..." or fit(FONT_B, "Game: " .. table.concat(words, " "), 220), P.gold, "AU_game",
+    "Ask the game for only some items: currency, wear location, type, stat, level" .. (#words > 0 and ("\nNow: " .. view.listCmd) or ""), #words > 0)
   y = y + lh + 10
   local list = shown()
   -- columns: fixed widths, the name takes what is left
@@ -531,17 +626,18 @@ local function drawMarket(P, x, y, right, bottom)
       nx = nx + WindowText(WIN, FONT, r.t, nx, ry + 1, limit, 0, r.c, false)
     end
     if not it.runs or #it.runs == 0 then text(FONT, it.name, nx, ry + 1, P.text, limit) end
-    text(FONT, tostring(it.lvl), colx[3] + 2, ry + 1, P.text)
-    local money = commas(it.bid) .. (it.cur ~= "Gold" and (" " .. it.cur) or "") .. (it.mine and " *" or "")
+    text(FONT, tostring(it.lvl), colx[3] + 2 + math.max(0, tw(FONT, "000") - tw(FONT, tostring(it.lvl))), ry + 1, P.text)      -- right-aligned
+    local money = commas(it.bid) .. " " .. it.cur .. (it.mine and " *" or "")
     text(it.mine and FONT_B or FONT, money, colx[4] + 2, ry + 1, it.mine and P.green or P.gold)
-    text(FONT, tostring(it.bids), colx[5] + 2, ry + 1, it.bids == 0 and P.muted or P.text)
+    if it.buyable then text(FONT_B, "Yes", colx[5] + 2, ry + 1, P.blue) end
+    text(FONT, tostring(it.bids), colx[6] + 2, ry + 1, it.bids == 0 and P.muted or P.text)
     local s = it.ends - os.time()
-    text(FONT, leftText(it.ends), colx[6] + 2, ry + 1, s <= 600 and P.red or (s <= 3600 and P.gold or P.text), right - sbw)
+    text(FONT, leftText(it.ends), colx[7] + 2, ry + 1, s <= 600 and P.red or (s <= 3600 and P.gold or P.text), right - sbw)
     hotspot("row" .. i, x, ry, right - sbw, ry + rowH, "AU_row",
       it.name .. "\n" .. commas(it.bid) .. " " .. it.cur .. ", " .. it.bids .. " bid(s)" .. (it.buyable and ", has buyout" or "") .. (it.mine and "\nYou are the high bidder" or "") .. "\nClick for details, right-click to bid or watch", true)
     WindowScrollwheelHandler(WIN, "row" .. i, "AU_wheel")
   end
-  if #list == 0 then text(FONT, #items == 0 and "No list yet. Click Refresh." or "Nothing matches.", x + PAD, listTop + 4, P.muted) end
+  if #list == 0 then text(FONT, listAt == 0 and "No list yet. Click Refresh." or "Nothing matches.", x + PAD, listTop + 4, P.muted) end
   if maxTop > 0 then
     local h = footer - listTop
     local th = math.max(16, math.floor(h * rows / #list))
@@ -715,6 +811,121 @@ function AU_search()
   if s then view.search = s; view.top = 0; safeDraw() end
 end
 function AU_refresh() refresh() end
+---------------------------------------------------------------------------
+-- The game filter panel: tick as many choices as you like, then Apply sends them in one go
+---------------------------------------------------------------------------
+local FWIN = "AuctionFilterWindow"
+local FW
+local picks = {}                              -- the words being put together; nothing is sent until Apply
+local fspots = {}
+local sizing = false                          -- resize() calls the draw function again, so it must not nest
+local function filterDraw()
+  if sizing or not (FW and WindowInfo(FWIN, 1)) then return end
+  local P = palette()
+  local function ftw(f, str) return WindowTextWidth(FWIN, f, str) end
+  local left, right = FW.bodyleft + PAD, FW.bodyleft + 540
+  local labelW = ftw(FONT_B, "Wear location") + 12
+  local bh, on = lh + 6, {}
+  for _, w in ipairs(picks) do on[w] = true end
+  local function layout(paint)                -- once to measure the height, once to draw
+    local y = FW.bodytop + 6
+    local x
+    local function btn(id, label, color, fn, lit)
+      local w = ftw(FONT_B, label) + 12
+      if x > left + labelW and x + w > right then x, y = left + labelW, y + bh + 3 end
+      if paint then
+        WindowRectOp(FWIN, 2, x, y, x + w, y + bh, lit and P.hot or P.panel)
+        WindowRectOp(FWIN, 1, x, y, x + w, y + bh, lit and P.gold or P.edge)
+        WindowText(FWIN, FONT_B, label, x + 6, y + 3, 0, 0, color, false)
+        WindowAddHotspot(FWIN, id, x, y, x + w, y + bh, "", "", "", "", fn, "", 1, 0)
+        fspots[#fspots + 1] = id
+      end
+      x = x + w + 4
+    end
+    local function label(str) if paint then WindowText(FWIN, FONT_B, str, left, y + 3, 0, 0, P.muted, false) end end
+    for _, g in ipairs(GAME) do
+      label(g[1]); x = left + labelW
+      for _, w in ipairs(g[3]) do btn("g_" .. w, w, on[w] and P.gold or P.text, "AU_gpick", on[w]) end
+      y = y + bh + 9
+    end
+    local nums = {}
+    for _, w in ipairs(picks) do if w:match("^%d+$") then nums[#nums + 1] = w end end
+    label("Level range"); x = left + labelW
+    btn("g__level", #nums > 0 and table.concat(nums, " to ") or "any...", #nums > 0 and P.gold or P.text, "AU_glevel", #nums > 0)
+    y = y + bh + 9
+    label("Command"); x = left + labelW
+    local cmd = gameCommand(picks)                 -- cut to fit, measured on this window (the list may be closed)
+    if ftw(FONT_B, cmd) > right - x - 16 then
+      while #cmd > 0 and ftw(FONT_B, cmd .. "..") > right - x - 16 do cmd = cmd:sub(1, -2) end
+      cmd = cmd .. ".."
+    end
+    btn("g__type", cmd, P.blue, "AU_gtype")
+    y = y + bh + 14
+    x = left
+    btn("g__apply", "  Apply  ", P.green, "AU_gapply")
+    btn("g__clear", "Clear all", P.text, "AU_gclear")
+    btn("g__cancel", "Cancel", P.text, "AU_gcancel")
+    return y + bh + 8
+  end
+  for _, id in ipairs(fspots) do WindowDeleteHotspot(FWIN, id) end
+  fspots = {}
+  local bottom = layout(false)
+  sizing = true
+  local ok, err = pcall(sizeWindow, FWIN, FW, right + PAD + FW.bodyleft, bottom)
+  sizing = false
+  if not ok then error(err, 0) end
+  WindowRectOp(FWIN, 2, FW.bodyleft, FW.bodytop, FW.bodyright + 1, FW.bodybottom + 1, P.bg)
+  layout(true)
+  FW:dress_window()
+  if BufferedRepaint then BufferedRepaint() else Redraw() end
+end
+function au_openFilters()
+  picks = gameWords(view.wantCmd or view.listCmd)
+  if not (FW and WindowInfo(FWIN, 1)) then
+    FW = ThemedBasicWindow(FWIN, 220, 140, 560, 420, "Game filters", "center", true, false,
+      function() filterDraw() end, function() filterDraw() end, function() FW = nil; fspots = {} end, nil, nil, true)
+  end
+  fontsFor(FWIN)
+  lh = WindowFontInfo(FWIN, FONT, 1) + 1
+  FW:show(); FW:bring_to_front()
+  filterDraw()
+end
+function au_closeFilters(delete)
+  if not FW then return end
+  if delete then FW:delete(); FW = nil; fspots = {} else FW:hide() end
+end
+function AU_game() au_openFilters() end
+
+local function panel(act)                     -- right-click anywhere in the panel is the window menu
+  return function(flags, id)
+    if bit.band(flags or 0, miniwin.hotspot_got_rh_mouse) ~= 0 then FW:right_click_menu(); return end
+    act(id)
+  end
+end
+AU_gpick = panel(function(id) picks = toggled(picks, id:sub(3)); filterDraw() end)
+AU_gclear = panel(function() picks = {}; filterDraw() end)
+AU_gcancel = panel(function() au_closeFilters() end)
+AU_gapply = panel(function()
+  if not IsConnected() then say("Not connected. Your choices are still here."); return end
+  au_closeFilters(); view.top = 0; refresh(gameCommand(picks))
+end)
+AU_glevel = panel(function()
+  local range = utils.inputbox("Lowest level, and optionally the highest (for example 100 150). Empty clears it.", "Level range", "")
+  if not range then return end
+  if not (range:match("^%s*$") or range:match("^%s*%d+%s*$") or range:match("^%s*%d+[%s%-]+%d+%s*$")) then say("'" .. range .. "' is not a level range."); return end
+  picks = levelled(picks, range); filterDraw()
+end)
+AU_gtype = panel(function()
+  local typed = utils.inputbox("Filter words, separated by spaces (for example 100 150 neck str gold). See help ifilter.",
+    "Type your own filter", table.concat(picks, " "))
+  if not typed then return end
+  typed = typed:lower():gsub("^%s*lbid%s+%-f%f[%s%z]", ""):gsub("^%s*market%s+filter%f[%s%z]", "")
+  if typed:find("[^%w%s]") then say("Filter words are letters and numbers only, so nothing was changed."); return end
+  picks = {}
+  for w in typed:gmatch("%w+") do picks[#picks + 1] = w end
+  filterDraw()
+end)
+
 function AU_wheel(flags)
   local step = bit.band(flags, 0x100) ~= 0 and 3 or -3
   if view.tab == "item" then view.itemTop = (view.itemTop or 0) + step else view.top = view.top + step end
@@ -818,7 +1029,7 @@ local function readHistory(num, captured)
     local who, amount, when, rest = line:match("^%s*(%a+)%s+([%d,]+)%s+(%d%d %a%a%a %d%d:%d%d:%d%d)(.-)%s*$")
     local cur, item = line:match("^%s*This is a (%a+) based auction for (.-)%s*$")
     if who then h.rows[#h.rows + 1] = { who = who, amount = amount, time = when, proxy = rest:find("proxy") ~= nil }
-    elseif cur then h.cur, h.item = cur, item
+    elseif cur then h.cur, h.item = currency(cur) or cur, item
     elseif line:match("Bid history for Auction") then header = true
     elseif not (line:match("^%s*Bidder%s+Amount%s+Time%s*$") or line:match("^%s*%-%-%-[%- ]*$")) then others[#others + 1] = { styles, line } end
   end
@@ -959,10 +1170,10 @@ function OnPluginInstall()
 end
 function OnPluginSaveState() SetVariable("watch", serialize.save("au_watch", watch)) end
 function OnPluginThemeChange() safeDraw() end
-function OnPluginClose() if AW then AW:delete() end; if HW then HW:delete() end end
-function OnPluginDisable() if AW then AW:hide() end; if HW then HW:hide() end end
+function OnPluginClose() au_closeFilters(true); if AW then AW:delete() end; if HW then HW:delete() end end
+function OnPluginDisable() au_closeFilters(); if AW then AW:hide() end; if HW then HW:hide() end end
 
-for _, fname in ipairs({ "AU_tab", "AU_filter", "AU_sort", "AU_search", "AU_refresh", "AU_bid", "AU_proxy", "AU_buyout", "AU_watch", "AU_history", "AU_reload", "AU_copyEnd" }) do
+for _, fname in ipairs({ "AU_tab", "AU_filter", "AU_sort", "AU_search", "AU_refresh", "AU_game", "AU_bid", "AU_proxy", "AU_buyout", "AU_watch", "AU_history", "AU_reload", "AU_copyEnd" }) do
   local act = _G[fname]
   _G[fname] = function(flags, id)
     if bit.band(flags or 0, miniwin.hotspot_got_rh_mouse) ~= 0 then AW:right_click_menu(); return end
@@ -971,7 +1182,7 @@ for _, fname in ipairs({ "AU_tab", "AU_filter", "AU_sort", "AU_search", "AU_refr
 end
 
 AuctionTest = { parseAmount = parseAmount, parseRow = parseRow, items = function() return items end, watch = function() return watch end,
-                view = view, detail = function() return detail end, ui = ui, shown = shown }
+                view = view, gameWords = gameWords, gameCommand = gameCommand, toggled = toggled, levelled = levelled, detail = function() return detail end, ui = ui, shown = shown }
 ]]>
 </script>
 </muclient>
