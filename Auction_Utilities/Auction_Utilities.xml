@@ -12,7 +12,7 @@
    save_state="y"
    date_written="2016-03-29 14:40:46"
    requires="4.98"
-   version="3.9"
+   version="4.0"
    >
 <description trim="y">
 <![CDATA[
@@ -473,6 +473,14 @@ end
 ---------------------------------------------------------------------------
 -- Watch alerts and the clock
 ---------------------------------------------------------------------------
+-- a sound file that comes with MUSHclient; Windows sound names such as !SystemAsterisk cannot be played by it
+local function beep()
+  for _, name in ipairs({ "beep-01.wav", "ding.wav" }) do
+    local path = GetInfo(74) .. name
+    local f = io.open(path, "rb")
+    if f then f:close(); Sound(path); return end
+  end
+end
 alerts = function()
   local now = os.time()
   for num, w in pairs(watch) do
@@ -481,7 +489,7 @@ alerts = function()
       elseif w.ends > now and w.ends - now <= 600 and not w.alerted then
         w.alerted = true
         say("Watched item " .. num .. " (" .. w.name .. ") closes in " .. leftText(w.ends) .. ".")
-        if opt("sound", "on") == "on" then Sound("!SystemAsterisk") end
+        if opt("sound", "on") == "on" then beep() end
       elseif w.ends - now > 600 then w.alerted = nil end
     end
   end
